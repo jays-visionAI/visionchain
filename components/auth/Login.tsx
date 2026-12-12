@@ -8,8 +8,10 @@ import {
     AlertCircle,
     ArrowLeft
 } from 'lucide-solid';
+import type { MultiFactorResolver } from 'firebase/auth';
 import { useAuth } from './authContext';
-import { getUserRole, getUserData } from '../../services/firebaseService';
+import { getUserRole, getUserData, getFirebaseAuth } from '../../services/firebaseService';
+import { totpResolverFrom, completeTotpSignIn, totpErrorMessage } from '../../services/totpMfa';
 import { useI18n } from '../../i18n/i18nContext';
 
 export default function Login() {
@@ -18,6 +20,31 @@ export default function Login() {
     const [showPassword, setShowPassword] = createSignal(false);
     const [error, setError] = createSignal('');
     const [isLoading, setIsLoading] = createSignal(false);
+    // Accounts with an authenticator app enrolled (the admin account) need a
+    // second step here too: Firebase will not finish the sign-in without it.
+    const [totpResolver, setTotpResolver] = createSignal<MultiFactorResolver | null>(null);
+    const [totpCode, setTotpCode] = createSignal('');
+
+    const handleTotp = async (e: Event) => {
+        e.preventDefault();
+        const r = totpResolver();
+        if (!r) return;
+        setError('');
+        setIsLoading(true);
+        try {
+            await completeTotpSignIn(r, totpCode());
+            navigate('/wallet', { replace: true });
+        } catch (err: any) {
+            console.error('TOTP sign-in error:', err);
+            setError(totpErrorMessage(err));
+            if (err?.code === 'auth/missing-multi-factor-session') {
+                setTotpResolver(null);
+                setTotpCode('');
+            }
+        } finally {
+            setIsLoading(false);
+        }
+    };
 
     const auth = useAuth();
     const navigate = useNavigate();
@@ -64,6 +91,12 @@ export default function Login() {
             }
 
         } catch (err: any) {
+            const resolver = totpResolverFrom(getFirebaseAuth(), err);
+            if (resolver) {
+                setTotpResolver(resolver);
+                setTotpCode('');
+                return;
+            }
             console.error('Login error:', err);
 
             // Error mapping
@@ -115,7 +148,43 @@ export default function Login() {
                         <p class="text-[10px] text-gray-500 mt-2 font-black uppercase tracking-[0.2em]">{t('auth.login.subtitle')}</p>
                     </div>
 
+                    {/* Second factor (authenticator app) */}
+                    <Show when={totpResolver()}>
+                        <form onSubmit={handleTotp} class="space-y-5">
+                            <p class="text-sm text-gray-300 text-center">Enter the 6-digit code from your authenticator app (Google Authenticator).</p>
+                            <input
+                                type="text"
+                                inputmode="numeric"
+                                autocomplete="one-time-code"
+                                maxLength={6}
+                                value={totpCode()}
+                                onInput={(e) => setTotpCode(e.currentTarget.value.replace(/\D/g, '').slice(0, 6))}
+                                placeholder="000000"
+                                class="w-full p-4 bg-white/5 border border-white/10 rounded-xl text-white text-center text-2xl tracking-[0.5em] placeholder-gray-600 focus:outline-none focus:border-cyan-500/50 box-border"
+                                required
+                                autofocus
+                            />
+                            <Show when={error()}>
+                                <div class="flex items-center gap-3 text-red-400 text-sm bg-red-500/10 border border-red-500/20 rounded-xl px-4 py-3">
+                                    <AlertCircle class="w-5 h-5 flex-shrink-0" />
+                                    <span>{error()}</span>
+                                </div>
+                            </Show>
+                            <button
+                                type="submit"
+                                disabled={isLoading() || totpCode().length !== 6}
+                                class="w-full py-4 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-500 text-white font-semibold transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+                            >
+                                {isLoading() ? t('auth.login.loggingIn') : t('auth.login.loginButton')}
+                            </button>
+                            <button type="button" onClick={() => { setTotpResolver(null); setTotpCode(''); setError(''); }} class="w-full text-xs text-gray-500 hover:text-white">
+                                Back
+                            </button>
+                        </form>
+                    </Show>
+
                     {/* Form */}
+                    <Show when={!totpResolver()}>
                     <form onSubmit={handleSubmit} class="space-y-5">
                         {/* Email Input */}
                         <div>
@@ -195,6 +264,7 @@ export default function Login() {
                             </a>
                         </div>
                     </form>
+                    </Show>
 
                     {/* Back Link */}
                     <div class="mt-8 pt-6 border-t border-white/5 text-center">

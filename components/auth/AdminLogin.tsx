@@ -1,19 +1,31 @@
-import { createSignal, Show } from 'solid-js';
+import { createSignal, Show, Switch, Match } from 'solid-js';
 import { useNavigate } from '@solidjs/router';
+import type { MultiFactorResolver, User } from 'firebase/auth';
+import QRCode from 'qrcode';
 import {
     Shield,
     Lock,
-    Mail,
     Eye,
     EyeOff,
     AlertCircle,
     ArrowLeft,
     Cpu,
     Zap,
-    Terminal
+    Terminal,
+    Smartphone
 } from 'lucide-solid';
-import { useAuth } from './authContext';
-import { getAdminConsoleRole, adminLogin } from '../../services/firebaseService';
+import { getAdminConsoleRole, getAdminFirebaseAuth } from '../../services/firebaseService';
+import {
+    signInWithPasswordOrTotp,
+    completeTotpSignIn,
+    hasTotp,
+    startTotpEnrollment,
+    finishTotpEnrollment,
+    totpErrorMessage,
+    TotpEnrollment,
+} from '../../services/totpMfa';
+
+type Step = 'password' | 'totp' | 'enroll';
 
 export default function AdminLogin() {
     const [email, setEmail] = createSignal('');
@@ -22,8 +34,65 @@ export default function AdminLogin() {
     const [error, setError] = createSignal('');
     const [isLoading, setIsLoading] = createSignal(false);
 
-    // const auth = useAuth(); // Removed global auth usage
+    // Second factor (Google Authenticator / any TOTP app)
+    const [step, setStep] = createSignal<Step>('password');
+    const [code, setCode] = createSignal('');
+    const [resolver, setResolver] = createSignal<MultiFactorResolver | null>(null);
+    const [pendingUser, setPendingUser] = createSignal<User | null>(null);
+    const [enrollment, setEnrollment] = createSignal<(TotpEnrollment & { qr: string }) | null>(null);
+
     const navigate = useNavigate();
+
+    const resetToPassword = () => {
+        setStep('password');
+        setCode('');
+        setResolver(null);
+        setPendingUser(null);
+        setEnrollment(null);
+    };
+
+    // Admins must have an authenticator enrolled before they reach the console.
+    const beginEnrollment = async (user: User) => {
+        try {
+            const e = await startTotpEnrollment(user, 'Vision Chain Admin');
+            const qr = await QRCode.toDataURL(e.uri, { margin: 1, width: 220 });
+            setPendingUser(user);
+            setEnrollment({ ...e, qr });
+            setCode('');
+            setStep('enroll');
+        } catch (err: any) {
+            const c = err?.code;
+            if (c === 'auth/operation-not-allowed' || c === 'auth/admin-restricted-operation') {
+                // TOTP is not enabled on the Firebase project yet. Do not lock the
+                // admin out over a project setting; the console warns instead.
+                console.warn('[AdminLogin] TOTP MFA is not enabled on this project; continuing without it.');
+                navigate('/adminsystem', { replace: true });
+                return;
+            }
+            console.error('[AdminLogin] TOTP enrollment could not start:', err);
+            setError(totpErrorMessage(err));
+        }
+    };
+
+    // After the password (and, if enrolled, the code): who is this?
+    const afterSignIn = async (user: User) => {
+        // Strict Role Check: admin is the custom claim on this session's
+        // token, never the users document's `role` (which a user could
+        // write on their own document). Partner still comes from `role`.
+        const role = await getAdminConsoleRole();
+        if (role === 'admin') {
+            if (!hasTotp(user)) {
+                await beginEnrollment(user);
+                return;
+            }
+            navigate('/adminsystem', { replace: true });
+        } else if (role === 'partner') {
+            navigate('/adminsystem', { replace: true });
+        } else {
+            // Access denied for this verified user
+            setError('Access denied. This account does not have admin privileges.');
+        }
+    };
 
     const handleSubmit = async (e: Event) => {
         e.preventDefault();
@@ -35,18 +104,14 @@ export default function AdminLogin() {
 
         try {
             // 1. Authenticate using Admin Isolated Auth
-            await adminLogin(emailVal, pwdVal);
-
-            // 2. Strict Role Check: admin is the custom claim on this session's
-            // token, never the users document's `role` (which a user could
-            // write on their own document). Partner still comes from `role`.
-            const role = await getAdminConsoleRole();
-            if (role === 'admin' || role === 'partner') {
-                navigate('/adminsystem', { replace: true });
-            } else {
-                // Access denied for this verified user
-                setError('Access denied. This account does not have admin privileges.');
+            const result = await signInWithPasswordOrTotp(getAdminFirebaseAuth(), emailVal, pwdVal);
+            if (result.kind === 'totp-required') {
+                setResolver(result.resolver);
+                setCode('');
+                setStep('totp');
+                return;
             }
+            await afterSignIn(result.user);
         } catch (err: any) {
             console.error('Admin Login error:', err);
             setError('Login failed. Please check your credentials.');
@@ -54,6 +119,57 @@ export default function AdminLogin() {
             setIsLoading(false);
         }
     };
+
+    const handleTotp = async (e: Event) => {
+        e.preventDefault();
+        const r = resolver();
+        if (!r) return resetToPassword();
+        setError('');
+        setIsLoading(true);
+        try {
+            const user = await completeTotpSignIn(r, code());
+            await afterSignIn(user);
+        } catch (err: any) {
+            console.error('Admin TOTP error:', err);
+            setError(totpErrorMessage(err));
+            if (err?.code === 'auth/missing-multi-factor-session') resetToPassword();
+        } finally {
+            setIsLoading(false);
+        }
+    };
+
+    const handleEnroll = async (e: Event) => {
+        e.preventDefault();
+        const user = pendingUser();
+        const en = enrollment();
+        if (!user || !en) return resetToPassword();
+        setError('');
+        setIsLoading(true);
+        try {
+            await finishTotpEnrollment(user, en.secret, code(), 'Google Authenticator');
+            navigate('/adminsystem', { replace: true });
+        } catch (err: any) {
+            console.error('Admin TOTP enrollment error:', err);
+            setError(totpErrorMessage(err));
+        } finally {
+            setIsLoading(false);
+        }
+    };
+
+    const codeInput = () => (
+        <input
+            type="text"
+            inputmode="numeric"
+            autocomplete="one-time-code"
+            maxLength={6}
+            value={code()}
+            onInput={(e) => setCode(e.currentTarget.value.replace(/\D/g, '').slice(0, 6))}
+            placeholder="000000"
+            class="w-full bg-black/40 border border-white/10 rounded-2xl py-4 px-4 text-center text-2xl font-black tracking-[0.5em] text-white placeholder:text-gray-700 focus:outline-none focus:border-cyan-500/50 focus:ring-1 focus:ring-cyan-500/20 transition-all"
+            required
+            autofocus
+        />
+    );
 
     return (
         <div class="min-h-screen bg-[#08080c] flex items-center justify-center p-4 relative overflow-hidden">
@@ -94,6 +210,8 @@ export default function AdminLogin() {
                         </div>
                     </div>
 
+                    <Switch>
+                    <Match when={step() === 'password'}>
                     {/* Form */}
                     <form onSubmit={handleSubmit} class="space-y-6 px-4">
                         <div class="space-y-4">
@@ -171,6 +289,72 @@ export default function AdminLogin() {
                             </div>
                         </button>
                     </form>
+                    </Match>
+
+                    {/* Second factor: code from the authenticator app */}
+                    <Match when={step() === 'totp'}>
+                        <form onSubmit={handleTotp} class="space-y-6 px-4">
+                            <div class="text-center space-y-2">
+                                <Smartphone class="w-8 h-8 text-cyan-400 mx-auto" />
+                                <p class="text-sm font-bold text-white">Two-factor verification</p>
+                                <p class="text-[11px] text-gray-400 leading-relaxed">Enter the 6-digit code from Google Authenticator for this account.</p>
+                            </div>
+                            {codeInput()}
+                            <Show when={error()}>
+                                <div class="flex items-center gap-3 bg-red-500/10 border border-red-500/20 rounded-2xl px-4 py-3 animate-shake">
+                                    <AlertCircle class="w-5 h-5 text-red-400 flex-shrink-0" />
+                                    <span class="text-[11px] font-bold text-red-400 leading-tight">{error()}</span>
+                                </div>
+                            </Show>
+                            <button
+                                type="submit"
+                                disabled={isLoading() || code().length !== 6}
+                                class="w-full py-4 rounded-2xl bg-gradient-to-r from-cyan-500 to-blue-600 text-white font-black text-[12px] uppercase tracking-[0.2em] shadow-lg shadow-cyan-500/20 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+                            >
+                                {isLoading() ? 'Verifying...' : 'Verify'}
+                            </button>
+                            <button type="button" onClick={resetToPassword} class="w-full text-[10px] font-bold text-gray-500 hover:text-white uppercase tracking-widest">
+                                Back
+                            </button>
+                        </form>
+                    </Match>
+
+                    {/* First admin sign-in: enroll an authenticator app */}
+                    <Match when={step() === 'enroll'}>
+                        <form onSubmit={handleEnroll} class="space-y-5 px-2">
+                            <div class="text-center space-y-2">
+                                <Smartphone class="w-8 h-8 text-cyan-400 mx-auto" />
+                                <p class="text-sm font-bold text-white">Set up two-factor authentication</p>
+                                <p class="text-[11px] text-gray-400 leading-relaxed">
+                                    Admin accounts need an authenticator app. In Google Authenticator tap <b>+</b>, then <b>Scan a QR code</b>, and enter the 6-digit code it shows.
+                                </p>
+                            </div>
+                            <Show when={enrollment()}>
+                                <div class="flex flex-col items-center gap-3">
+                                    <img src={enrollment()!.qr} alt="Authenticator QR code" class="w-48 h-48 rounded-xl bg-white p-2" />
+                                    <details class="w-full text-center">
+                                        <summary class="text-[10px] font-bold text-gray-500 uppercase tracking-widest cursor-pointer">Can't scan? Enter the key</summary>
+                                        <code class="block mt-2 break-all text-[11px] text-cyan-300 bg-black/40 rounded-xl px-3 py-2 select-all">{enrollment()!.key}</code>
+                                    </details>
+                                </div>
+                            </Show>
+                            {codeInput()}
+                            <Show when={error()}>
+                                <div class="flex items-center gap-3 bg-red-500/10 border border-red-500/20 rounded-2xl px-4 py-3 animate-shake">
+                                    <AlertCircle class="w-5 h-5 text-red-400 flex-shrink-0" />
+                                    <span class="text-[11px] font-bold text-red-400 leading-tight">{error()}</span>
+                                </div>
+                            </Show>
+                            <button
+                                type="submit"
+                                disabled={isLoading() || code().length !== 6}
+                                class="w-full py-4 rounded-2xl bg-gradient-to-r from-cyan-500 to-blue-600 text-white font-black text-[12px] uppercase tracking-[0.2em] shadow-lg shadow-cyan-500/20 transition-all disabled:opacity-50 disabled:cursor-not-allowed"
+                            >
+                                {isLoading() ? 'Enrolling...' : 'Turn on two-factor'}
+                            </button>
+                        </form>
+                    </Match>
+                    </Switch>
 
                     {/* Footer Nav */}
                     <div class="mt-10 pt-8 border-t border-white/5 flex items-center justify-between">
