@@ -3072,12 +3072,13 @@ exports.updateBridgeLimits = onRequest({ cors: true, invoker: "public", secrets:
   }
 
   try {
-    const { adminKey, minLock, maxLock, maxDailyPerUser, globalDaily } = req.body;
+    // P0 SECURITY (2026-11-24): this was gated by a fixed key written in this
+    // file, and the repository is public, so anyone could change the bridge
+    // limits with the executor key. Admin is the admin claim, like every other
+    // admin endpoint (Authorization: Bearer <ID token>).
+    if (!(await verifyAdminRequest(req, res))) return;
 
-    // Simple admin key check (should use proper auth in production)
-    if (adminKey !== "vcn-admin-2026") {
-      return res.status(403).json({ error: "Unauthorized" });
-    }
+    const { minLock, maxLock, maxDailyPerUser, globalDaily } = req.body;
 
     // Default values if not provided
     const newMinLock = minLock || "0.1"; // 0.1 VCN
@@ -6028,6 +6029,28 @@ async function generatePasswordChangedEmailHtml(targetEmail, timestamp) {
   return emailBaseLayout(body, "Your Vision Chain password has been changed");
 }
 
+// Reset codes: every wrong guess counts, in verifyResetCode and
+// completePasswordReset alike. See functions/passwordReset.js.
+const { createResetCodes } = require("./passwordReset");
+const { checkResetCode, countResetFailure } = createResetCodes({ db, crypto });
+
+/**
+ * Whether the account holds the admin claim. Self-service reset is closed to
+ * admin accounts: on 2026-11-23 an attacker requested resets for the admin
+ * account and guessed codes. An admin resets through the Firebase console.
+ *
+ * @param {string} emailLower the account
+ * @return {Promise<boolean>}
+ */
+async function isAdminAccount(emailLower) {
+  try {
+    const user = await admin.auth().getUserByEmail(emailLower);
+    return isAdminToken(user.customClaims || {});
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Step 1: Request password reset - sends verification code to email
  */
@@ -6073,6 +6096,14 @@ exports.requestPasswordReset = onRequest({ cors: true, invoker: "public", secret
     if (!userExists) {
       // Don't reveal whether email exists (security best practice)
       console.log(`[PasswordReset] Email not found anywhere: ${emailLower}`);
+      return res.status(200).json({ success: true, message: "If this email exists, a reset code has been sent." });
+    }
+
+    // Admin accounts reset through the Firebase console only. Same answer as
+    // for an unknown address, so this does not reveal which accounts are admins.
+    if (await isAdminAccount(emailLower)) {
+      await logSecurityEvent(emailLower, "PASSWORD_RESET_BLOCKED_ADMIN", { ip: req.ip }, db);
+      console.warn(`[PasswordReset] Refused for an admin account: ${emailLower}`);
       return res.status(200).json({ success: true, message: "If this email exists, a reset code has been sent." });
     }
 
@@ -6130,38 +6161,11 @@ exports.verifyResetCode = onRequest({ cors: true, invoker: "public" }, async (re
 
     const emailLower = email.toLowerCase().trim();
 
-    // Get reset token
-    const tokenDoc = await db.collection("password_reset_tokens").doc(emailLower).get();
-    if (!tokenDoc.exists) {
-      return res.status(400).json({ error: "No password reset request found. Please request a new code." });
-    }
-
-    const tokenData = tokenDoc.data();
-
-    // Check if already used
-    if (tokenData.used) {
-      return res.status(400).json({ error: "This code has already been used. Please request a new one." });
-    }
-
-    // Check expiry
-    if (Date.now() > tokenData.expiresAt) {
-      return res.status(400).json({ error: "Code has expired. Please request a new one." });
-    }
-
-    // Check attempts (max 5)
-    if (tokenData.attempts >= 5) {
-      await db.collection("password_reset_tokens").doc(emailLower).update({ used: true });
-      await logSecurityEvent(emailLower, "PASSWORD_RESET_TOO_MANY_ATTEMPTS", {}, db);
-      return res.status(400).json({ error: "Too many failed attempts. Please request a new code." });
-    }
-
-    // Verify code
-    const codeHash = crypto.createHash("sha256").update(code).digest("hex");
-    if (codeHash !== tokenData.codeHash) {
-      await db.collection("password_reset_tokens").doc(emailLower).update({
-        attempts: admin.firestore.FieldValue.increment(1),
-      });
-      return res.status(400).json({ error: "Invalid code. Please check and try again." });
+    // Check the code; a wrong guess counts (see checkResetCode).
+    const check = await checkResetCode(emailLower, code);
+    if (!check.ok) {
+      if (check.tooMany) await logSecurityEvent(emailLower, "PASSWORD_RESET_TOO_MANY_ATTEMPTS", { ip: req.ip }, db);
+      return res.status(400).json({ error: check.error });
     }
 
     // Check if user has TOTP enabled
@@ -6206,26 +6210,16 @@ exports.completePasswordReset = onRequest({ cors: true, invoker: "public", secre
 
     const emailLower = email.toLowerCase().trim();
 
-    // Re-verify reset token
-    const tokenDoc = await db.collection("password_reset_tokens").doc(emailLower).get();
-    if (!tokenDoc.exists) {
+    if (await isAdminAccount(emailLower)) {
+      await logSecurityEvent(emailLower, "PASSWORD_RESET_BLOCKED_ADMIN", { ip: req.ip }, db);
       return res.status(400).json({ error: "No password reset request found." });
     }
 
-    const tokenData = tokenDoc.data();
-
-    if (tokenData.used) {
-      return res.status(400).json({ error: "This reset code has already been used." });
-    }
-
-    if (Date.now() > tokenData.expiresAt) {
-      return res.status(400).json({ error: "Code has expired. Please request a new one." });
-    }
-
-    // Verify code again
-    const codeHash = crypto.createHash("sha256").update(code).digest("hex");
-    if (codeHash !== tokenData.codeHash) {
-      return res.status(400).json({ error: "Invalid code." });
+    // Re-verify the code; a wrong guess counts here too (see checkResetCode).
+    const check = await checkResetCode(emailLower, code);
+    if (!check.ok) {
+      if (check.tooMany) await logSecurityEvent(emailLower, "PASSWORD_RESET_TOO_MANY_ATTEMPTS", { ip: req.ip }, db);
+      return res.status(400).json({ error: check.error });
     }
 
     // Check TOTP if required
@@ -6249,7 +6243,8 @@ exports.completePasswordReset = onRequest({ cors: true, invoker: "public", secre
         });
 
         if (!matchingCode) {
-          await logSecurityEvent(emailLower, "PASSWORD_RESET_BACKUP_FAILED", { code: totpCode }, db);
+          await countResetFailure(emailLower);
+          await logSecurityEvent(emailLower, "PASSWORD_RESET_BACKUP_FAILED", { ip: req.ip }, db);
           return res.status(400).json({ error: "Invalid or already used backup code." });
         }
 
@@ -6274,10 +6269,18 @@ exports.completePasswordReset = onRequest({ cors: true, invoker: "public", secre
         const isValid = totpAuth.check(totpCode, secret);
 
         if (!isValid) {
-          await logSecurityEvent(emailLower, "PASSWORD_RESET_TOTP_FAILED", { code: totpCode }, db);
+          await countResetFailure(emailLower);
+          await logSecurityEvent(emailLower, "PASSWORD_RESET_TOTP_FAILED", { ip: req.ip }, db);
           return res.status(400).json({ error: "Invalid authenticator code. Please try again." });
         }
       }
+    }
+
+    // Consume the code before the password changes, in one transaction, so
+    // two concurrent requests cannot both use it.
+    const consumed = await checkResetCode(emailLower, code, { consume: true });
+    if (!consumed.ok) {
+      return res.status(400).json({ error: consumed.error });
     }
 
     // Update password via Firebase Admin SDK (or create Auth account if missing)
@@ -6306,11 +6309,7 @@ exports.completePasswordReset = onRequest({ cors: true, invoker: "public", secre
       });
     }
 
-    // Mark token as used
-    await db.collection("password_reset_tokens").doc(emailLower).update({
-      used: true,
-      usedAt: Date.now(),
-    });
+    // (The code was consumed above, before the password changed.)
 
     // Send confirmation email with user's locale timezone
     const userTimezone = timezone || "UTC";
@@ -6346,7 +6345,7 @@ exports.completePasswordReset = onRequest({ cors: true, invoker: "public", secre
     return res.status(200).json({ success: true, message: "Password has been changed successfully." });
   } catch (err) {
     console.error("[PasswordReset] Complete failed:", err);
-    return res.status(500).json({ error: err.message || "Failed to reset password." });
+    return res.status(500).json({ error: "Failed to reset password." });
   }
 });
 
@@ -30660,12 +30659,12 @@ exports.adminSetNodeRelease = onCall({
   memory: "256MiB",
 }, async (request) => {
   try {
-    const { version, downloads, releaseNotes, minVersion, adminKey } = request.data;
-
-    // Admin auth check
-    if (adminKey !== "vcn-admin-2026") {
-      throw new HttpsError("permission-denied", "Unauthorized");
-    }
+    // P0 SECURITY (2026-11-24): the three release endpoints were gated by a
+    // fixed key written in this file, and the repository is public, so anyone
+    // could point every node operator's download at a file of their choosing.
+    // Admin is the admin claim now, like every other admin endpoint.
+    await assertAdminCaller(request);
+    const { version, downloads, releaseNotes, minVersion } = request.data || {};
 
     if (!version || !downloads) {
       throw new HttpsError("invalid-argument", "version and downloads required");
@@ -30714,11 +30713,8 @@ exports.adminGetUploadUrl = onCall({
   timeoutSeconds: 60,
 }, async (request) => {
   try {
-    const { adminKey, version, platform, filename } = request.data;
-
-    if (adminKey !== "vcn-admin-2026") {
-      throw new HttpsError("permission-denied", "Unauthorized");
-    }
+    await assertAdminCaller(request);   // see adminSetNodeRelease
+    const { version, platform, filename } = request.data || {};
     if (!version || !platform || !filename) {
       throw new HttpsError("invalid-argument", "version, platform, filename required");
     }
@@ -30759,12 +30755,9 @@ exports.adminFinalizeRelease = onCall({
   timeoutSeconds: 120,
 }, async (request) => {
   try {
-    const { adminKey, version, releaseNotes, platforms } = request.data;
+    await assertAdminCaller(request);   // see adminSetNodeRelease
+    const { version, releaseNotes, platforms } = request.data || {};
     // platforms: { mac_arm64: "filename.dmg", mac_x64: "filename.dmg", windows: "filename.exe" }
-
-    if (adminKey !== "vcn-admin-2026") {
-      throw new HttpsError("permission-denied", "Unauthorized");
-    }
     if (!version || !platforms) {
       throw new HttpsError("invalid-argument", "version and platforms required");
     }

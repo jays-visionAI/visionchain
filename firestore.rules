@@ -296,7 +296,30 @@ service cloud.firestore {
     // as `hasDedicatedRule`; it is a separate predicate only so this change
     // and the `transactions` one could each land without the other.
     function isServerOwned(col) {
-      return col == 'agents' || col == 'fee_reconciliation';
+      return col == 'agents' || col == 'fee_reconciliation' || isAccountSecurity(col);
+    }
+
+    // Account security state, read and written only by Cloud Functions (the
+    // Admin SDK bypasses these rules). No client code touches any of them.
+    //
+    // P0 SECURITY (2026-11-24): the catch-all let any signed-in user read and
+    // write all of these. A throwaway account could write
+    // password_reset_tokens/{victim} with a code hash of its choosing, set
+    // security_totp/{victim}.enabled = false, then call the public
+    // completePasswordReset and take over any account, the admin's included.
+    // It could also read a pending reset's sha256 code hash (a 6-digit code,
+    // reversed instantly), reset rate_limits, and erase security_audit_log.
+    function isAccountSecurity(col) {
+      return col in [
+        'password_reset_tokens',
+        'security_totp',
+        'rate_limits',
+        'security_rate_limits',
+        'security_audit_log',
+        'security_devices',
+        'security_ip_history',
+        'wallets_encrypted'
+      ];
     }
 
     // Web push device tokens. Written by the browser when a user enables
