@@ -138,7 +138,7 @@ async function runCases(rules) {
     const partner = as('p1', { email: 'partner@example.com' });
     const partner2 = as('p2', { email: 'partner2@example.com' });
     const claimAdmin = as('boss', { email: 'boss@example.com', admin: true }); // not on the rules' email list
-    const listAdmin = as('jays', { email: 'jays@visai.io' }); // on the email list, no claim yet
+    const listAdmin = as('jays', { email: 'jays@visai.io' }); // was on the old email list; no claim
     const results = [];
 
     const expect = async (name, want, fn) => {
@@ -241,7 +241,10 @@ async function runCases(rules) {
     await expect('claim admin pre-registers an invitee', 'allow', () => setDoc(users(claimAdmin, 'invitee@example.com'), { email: 'invitee@example.com', role: 'user', partnerCode: 'P1', status: 'PendingActivation', createdAt: '2026-10-19' }));
     await expect('claim admin writes config/rp_rewards', 'allow', () => setDoc(doc(claimAdmin, 'config/rp_rewards'), { rate: 2 }));
     await expect('claim admin sets the referral rates (AdminReferrals)', 'allow', () => setDoc(doc(claimAdmin, 'referral_configs/global'), { tier1Rate: 0.12, tier2Rate: 0.03, enabledEvents: ['token_sale'] }, { merge: true }));
-    await expect("email-list admin (no claim yet) sets a user's role", 'allow', () => updateDoc(users(listAdmin, 'u2@example.com'), { role: 'user' }));
+    // The rules' email allowlist is gone (2026-12-12): a formerly listed
+    // address without the claim is an ordinary user.
+    await expect("formerly listed address without the claim sets a user's role", 'deny', () => updateDoc(users(listAdmin, 'u2@example.com'), { role: 'user' }));
+    await expect('formerly listed address without the claim writes config/rp_rewards', 'deny', () => setDoc(doc(listAdmin, 'config/rp_rewards'), { rate: 3 }));
 
     await env.cleanup();
     return results;

@@ -72,10 +72,10 @@ const ACTIVE_SERVER_KEY = REAL_SERVER_KEY || LEGACY_SERVER_KEY;
 
 const _serverKeyBuf = (k) => Buffer.from(k.padEnd(32, "0").slice(0, 32)); // MUST be 32 bytes
 
-// Single source of truth for admin identities. Used by the agentGateway admin
-// gate (ADMIN_ONLY_ACTIONS) and storage_rewards.run_accrual. Adding an admin
-// must happen HERE, not by re-hardcoding a list at a call site.
-const VCN_ADMIN_EMAILS = ["sangky94@gmail.com", "jays@visai.io"];
+// Admin identity is the `admin` custom claim (functions/adminGate.js), granted
+// with functions/scripts/grant-admin-claims.cjs. The email allowlist that used
+// to live here (VCN_ADMIN_EMAILS) is gone: it ignored email_verified and
+// admitted a listed address without the claim (2026-12-12).
 
 /**
  * Server-side AES-256-GCM encryption (uses the active/real key).
@@ -9612,6 +9612,11 @@ async function authenticateFirebaseUser(idToken) {
     }
     const uid = decoded.uid;
     const email = decoded.email || "";
+    // The `admin` custom claim, the same test adminGate.js applies everywhere
+    // else. The gateway's admin-only actions used to compare `email` with
+    // VCN_ADMIN_EMAILS instead, which admitted a listed address with no claim
+    // and an unverified email (2026-12-12).
+    const isAdmin = isAdminToken(decoded);
 
     // Look up user doc to get walletAddress
     const userDoc = await db.collection("users").doc(uid).get();
@@ -9630,6 +9635,7 @@ async function authenticateFirebaseUser(idToken) {
         email: email.toLowerCase(),
         walletAddress: userData.walletAddress || "",
         displayName: userData.displayName || email.split("@")[0],
+        isAdmin,
       };
     }
 
@@ -9641,6 +9647,7 @@ async function authenticateFirebaseUser(idToken) {
       email: (userData.email || email).toLowerCase(),
       walletAddress: userData.walletAddress || "",
       displayName: userData.displayName || email.split("@")[0],
+      isAdmin,
     };
   } catch (err) {
     console.warn("[Agent Gateway] Firebase auth failed:", err.message);
@@ -10584,7 +10591,7 @@ exports.agentGateway = onRequest({
         return res.status(401).json({ error: "Admin Firebase auth token required for this action" });
       }
       const adminUser = await authenticateFirebaseUser(firebaseIdToken);
-      if (!adminUser || !VCN_ADMIN_EMAILS.includes((adminUser.email || "").toLowerCase())) {
+      if (!adminUser || adminUser.isAdmin !== true) {
         return res.status(403).json({ error: "Not an admin" });
       }
     }
@@ -15692,7 +15699,7 @@ exports.agentGateway = onRequest({
           return res.status(401).json({ error: "Admin Firebase auth token required" });
         }
         const adminUser = await authenticateFirebaseUser(firebaseIdToken);
-        if (!adminUser || !VCN_ADMIN_EMAILS.includes((adminUser.email || "").toLowerCase())) {
+        if (!adminUser || adminUser.isAdmin !== true) {
           return res.status(403).json({ error: "Not an admin" });
         }
         // Gateway timeout is 120s — keep runs small; the daily job covers

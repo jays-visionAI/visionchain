@@ -150,8 +150,9 @@ const FEE_DOC = {
 /** Must not be caught by the `agents` rule: its collection is `dex`. */
 const DEX_AGENT_DOC = { id: 'mm-alpha', role: 'market_maker' };
 
-/** Admin by the rules' own `isAdmin()` email list. */
-const ADMIN_EMAIL = 'jays@visai.io';
+/** Admin by the `admin` claim, the only thing `isAdmin()` accepts since 2026-12-12. */
+const ADMIN_EMAIL = 'admin@example.com';
+const ADMIN_CLAIMS = { email: ADMIN_EMAIL, admin: true };
 
 /**
  * Classify one request. A rejection that is not a permission denial (say
@@ -186,7 +187,7 @@ async function runCases(rules) {
     const anon = env.unauthenticatedContext().firestore();
     const user = env.authenticatedContext('u1', { email: 'u1@example.com' }).firestore();
     const owner = env.authenticatedContext('owner1', { email: AGENT_DOC.ownerEmail }).firestore();
-    const admin = env.authenticatedContext('admin1', { email: ADMIN_EMAIL }).firestore();
+    const admin = env.authenticatedContext('admin1', ADMIN_CLAIMS).firestore();
     const results = [];
 
     // Re-seeded before every case, the way the server writes these documents

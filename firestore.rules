@@ -87,14 +87,15 @@ service cloud.firestore {
 
     // Admin is the `admin` custom claim: what every admin Cloud Function checks
     // (functions/adminGate.js), settable only with the Admin SDK
-    // (functions/scripts/grant-admin-claims.cjs). The email list is the older
-    // rules-only allowlist, kept so these rules do not depend on the claims
-    // having been granted first; it can go once they have. `&&` binds tighter
-    // than `||`: this is claim OR (signed in AND listed).
+    // (functions/scripts/grant-admin-claims.cjs).
+    //
+    // P0 SECURITY (2026-12-12): the claim is the only way in. There used to be
+    // an email allowlist beside it, matched against token.email without
+    // email_verified, which made a listed address an admin to these rules
+    // whether or not its account held the claim. One listed account had no
+    // claim and was signed in to during the 2026-11-23 attack.
     function isAdmin() {
-      return (request.auth != null && request.auth.token.get('admin', false) == true)
-        || request.auth != null
-        && request.auth.token.email in ['jays@visai.io', 'sangky94@gmail.com'];
+      return request.auth != null && request.auth.token.get('admin', false) == true;
     }
 
     // Transaction records (the explorer's index of on-chain activity).
@@ -336,9 +337,38 @@ service cloud.firestore {
         && resource.data.userId == request.auth.token.email;
     }
 
+    // Token sale allocations, one document per investor keyed by lowercase
+    // email. The admin console writes them (CSV upload, manual invite, vesting
+    // deploy); the investor's own browser only moves the status along and
+    // records the wallet it created (userRegister, activateAccountWithToken,
+    // updateWalletStatus in services/firebaseService.ts).
+    //
+    // P0 SECURITY (2026-12-12): until now token_sales fell to the catch-all,
+    // so any signed-in user (and sign-up is open) could read every
+    // investor's allocation, rewrite amountToken / partnerCode / vesting
+    // terms, or delete the record outright.
+    function isSaleOwner(email) {
+      return request.auth != null
+        && request.auth.token.email is string
+        && request.auth.token.email.lower() == email.lower();
+    }
+
+    match /token_sales/{email} {
+      allow read: if isAdmin() || isSaleOwner(email);
+      allow create, delete: if isAdmin();
+      allow update: if isAdmin()
+        || (isSaleOwner(email)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+            'status', 'walletAddress', 'testnetDistributed', 'distributedAmount', 'distributedAt'
+          ])
+          && (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['status'])
+            || request.resource.data.status in ['Registered', 'WalletCreated']));
+    }
+
     // Everything else: previous behaviour (any signed-in user), EXCEPT the
-    // reward ledgers (server-write-only), `config` (admin-write-only) and
-    // `transactions` (no bridge records from a client).
+    // reward ledgers (server-write-only), `config` (admin-write-only),
+    // `transactions` (no bridge records from a client) and `token_sales`
+    // (admin, plus the investor's own status/wallet).
     //
     // `config` MUST be excluded here explicitly. Firestore rules are additive,
     // so the admin-only `allow write` above grants nothing on its own — this
@@ -346,7 +376,7 @@ service cloud.firestore {
     // the exclusion, "non-admin writes config/rp_rewards" passes when it
     // should be denied.
     function hasDedicatedRule(col) {
-      return col == 'config' || col == 'fcm_tokens' || col == 'transactions';
+      return col == 'config' || col == 'fcm_tokens' || col == 'transactions' || col == 'token_sales';
     }
 
     // `hasDedicatedRule` must gate READ as well as write. Rules are additive,
