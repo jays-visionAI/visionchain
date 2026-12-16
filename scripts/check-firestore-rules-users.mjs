@@ -137,7 +137,8 @@ async function runCases(rules) {
     const selfPromoted = as('fake', { email: 'fake@example.com' }); // wrote role: 'admin' before the fix
     const partner = as('p1', { email: 'partner@example.com' });
     const partner2 = as('p2', { email: 'partner2@example.com' });
-    const claimAdmin = as('boss', { email: 'boss@example.com', admin: true }); // not on the rules' email list
+    const claimAdmin = as('boss', { email: 'boss@example.com', admin: true, firebase: { sign_in_provider: 'password', sign_in_second_factor: 'totp' } }); // not on the rules' email list
+    const claimAdminNo2fa = as('boss', { email: 'boss@example.com', admin: true, firebase: { sign_in_provider: 'password' } }); // password-only sign-in
     const listAdmin = as('jays', { email: 'jays@visai.io' }); // was on the old email list; no claim
     const results = [];
 
@@ -236,6 +237,8 @@ async function runCases(rules) {
     await expect('user deletes own doc', 'allow', () => deleteDoc(users(as('u4', { email: 'u4@example.com' }), 'u4@example.com')));
 
     // --- admin, via the custom claim ---
+    await expect("claim admin without the 2FA step cannot set a user's role", 'deny', () => setDoc(users(claimAdminNo2fa, 'u2@example.com'), { role: 'partner', updatedAt: '2026-10-19' }, { merge: true }));
+    await expect('claim admin without the 2FA step cannot write config/rp_rewards', 'deny', () => setDoc(doc(claimAdminNo2fa, 'config/rp_rewards'), { rate: 3 }));
     await expect("claim admin sets a user's role to partner", 'allow', () => setDoc(users(claimAdmin, 'u2@example.com'), { role: 'partner', updatedAt: '2026-10-19' }, { merge: true }));
     await expect("claim admin bumps a user's adminSentTotal", 'allow', () => updateDoc(users(claimAdmin, 'u2@example.com'), { adminSentTotal: increment(100) }));
     await expect('claim admin pre-registers an invitee', 'allow', () => setDoc(users(claimAdmin, 'invitee@example.com'), { email: 'invitee@example.com', role: 'user', partnerCode: 'P1', status: 'PendingActivation', createdAt: '2026-10-19' }));

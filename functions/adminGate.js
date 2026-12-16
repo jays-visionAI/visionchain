@@ -32,6 +32,20 @@ function isAdminToken(token) {
 }
 
 /**
+ * Whether a verified ID token is an admin *session*: the admin claim, and a
+ * sign-in that passed the authenticator-app second factor (Firebase MFA,
+ * TOTP). Every admin gate uses this; isAdminToken alone answers whether an
+ * account (its custom claims) is an admin, for checks about an account rather
+ * than about the caller's session.
+ *
+ * @param {object|undefined} token a verified ID token
+ * @return {boolean} true only for the admin claim on a TOTP-verified sign-in
+ */
+function isAdminSession(token) {
+  return isAdminToken(token) && token?.firebase?.sign_in_second_factor === "totp";
+}
+
+/**
  * @param {object} deps
  * @param {Function} deps.HttpsError firebase-functions' HttpsError
  * @param {function(string): Promise<object>} deps.verifyIdToken verifies a
@@ -51,6 +65,9 @@ function createAdminGate({ HttpsError, verifyIdToken }) {
     const email = request.auth.token?.email?.toLowerCase();
     if (!email || !isAdminToken(request.auth.token)) {
       throw new HttpsError("permission-denied", "Admin access required.");
+    }
+    if (!isAdminSession(request.auth.token)) {
+      throw new HttpsError("permission-denied", "Admin access requires a two-factor (authenticator app) sign-in.");
     }
     return email;
   }
@@ -82,10 +99,14 @@ function createAdminGate({ HttpsError, verifyIdToken }) {
       res.status(403).json({ error: "Admin access required" });
       return null;
     }
+    if (!isAdminSession(decoded)) {
+      res.status(403).json({ error: "Admin access requires a two-factor (authenticator app) sign-in" });
+      return null;
+    }
     return decoded;
   }
 
-  return { isAdminToken, assertAdminCaller, verifyAdminRequest };
+  return { isAdminToken, isAdminSession, assertAdminCaller, verifyAdminRequest };
 }
 
-module.exports = { isAdminToken, createAdminGate };
+module.exports = { isAdminToken, isAdminSession, createAdminGate };

@@ -3145,7 +3145,7 @@ exports.updateBridgeLimits = onRequest({ cors: true, invoker: "public", secrets:
 // functions/test/adminGate.test.cjs for the cases it is held to. Every admin
 // endpoint below goes through one of these.
 const { createAdminGate } = require("./adminGate");
-const { isAdminToken, assertAdminCaller, verifyAdminRequest } = createAdminGate({
+const { isAdminToken, isAdminSession, assertAdminCaller, verifyAdminRequest } = createAdminGate({
   HttpsError,
   verifyIdToken: (idToken) => admin.auth().verifyIdToken(idToken),
 });
@@ -9615,8 +9615,9 @@ async function authenticateFirebaseUser(idToken) {
     // The `admin` custom claim, the same test adminGate.js applies everywhere
     // else. The gateway's admin-only actions used to compare `email` with
     // VCN_ADMIN_EMAILS instead, which admitted a listed address with no claim
-    // and an unverified email (2026-12-12).
-    const isAdmin = isAdminToken(decoded);
+    // and an unverified email (2026-12-12). And, like every admin gate, only a
+    // session that passed the authenticator-app second factor (2026-12-16).
+    const adminSession = isAdminSession(decoded);
 
     // Look up user doc to get walletAddress
     const userDoc = await db.collection("users").doc(uid).get();
@@ -9635,7 +9636,7 @@ async function authenticateFirebaseUser(idToken) {
         email: email.toLowerCase(),
         walletAddress: userData.walletAddress || "",
         displayName: userData.displayName || email.split("@")[0],
-        isAdmin,
+        adminSession,
       };
     }
 
@@ -9647,7 +9648,7 @@ async function authenticateFirebaseUser(idToken) {
       email: (userData.email || email).toLowerCase(),
       walletAddress: userData.walletAddress || "",
       displayName: userData.displayName || email.split("@")[0],
-      isAdmin,
+      adminSession,
     };
   } catch (err) {
     console.warn("[Agent Gateway] Firebase auth failed:", err.message);
@@ -10591,7 +10592,7 @@ exports.agentGateway = onRequest({
         return res.status(401).json({ error: "Admin Firebase auth token required for this action" });
       }
       const adminUser = await authenticateFirebaseUser(firebaseIdToken);
-      if (!adminUser || adminUser.isAdmin !== true) {
+      if (!adminUser || adminUser.adminSession !== true) {
         return res.status(403).json({ error: "Not an admin" });
       }
     }
@@ -15699,7 +15700,7 @@ exports.agentGateway = onRequest({
           return res.status(401).json({ error: "Admin Firebase auth token required" });
         }
         const adminUser = await authenticateFirebaseUser(firebaseIdToken);
-        if (!adminUser || adminUser.isAdmin !== true) {
+        if (!adminUser || adminUser.adminSession !== true) {
           return res.status(403).json({ error: "Not an admin" });
         }
         // Gateway timeout is 120s — keep runs small; the daily job covers
@@ -32459,8 +32460,8 @@ exports.setQuantEngineConfig = onCall(async (request) => {
   const uid = request.auth?.uid;
   if (!uid) throw new Error("Authentication required");
 
-  // Admin check
-  if (!isAdminToken(request.auth.token)) {
+  // Admin check: the claim on a two-factor (TOTP) sign-in, as in adminGate.js
+  if (!isAdminSession(request.auth.token)) {
     return { success: false, error: "Admin access required" };
   }
 

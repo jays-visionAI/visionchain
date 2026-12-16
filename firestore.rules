@@ -94,8 +94,14 @@ service cloud.firestore {
     // email_verified, which made a listed address an admin to these rules
     // whether or not its account held the claim. One listed account had no
     // claim and was signed in to during the 2026-11-23 attack.
+    //
+    // And the session must have passed the authenticator-app second factor
+    // (Firebase MFA, TOTP; added 2026-12-16): a password alone, or a token
+    // from a session that never did the second step, is not an admin here.
     function isAdmin() {
-      return request.auth != null && request.auth.token.get('admin', false) == true;
+      return request.auth != null
+        && request.auth.token.get('admin', false) == true
+        && request.auth.token.get('firebase', {}).get('sign_in_second_factor', '') == 'totp';
     }
 
     // Transaction records (the explorer's index of on-chain activity).

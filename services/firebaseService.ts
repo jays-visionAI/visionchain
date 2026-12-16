@@ -2743,8 +2743,15 @@ export const getAdminConsoleRole = async (): Promise<'admin' | 'user' | 'partner
     const user = getAdminFirebaseAuth().currentUser;
     if (!user?.email) return 'user';
     try {
-        const { claims } = await user.getIdTokenResult(true);
+        const { claims, signInSecondFactor } = await user.getIdTokenResult(true);
         if (claims.admin === true) {
+            // Same test as firestore.rules isAdmin() and functions/adminGate.js:
+            // the claim counts only on a session that passed the
+            // authenticator-app (TOTP) second factor.
+            if (signInSecondFactor !== 'totp') {
+                console.warn('[Admin] This session did not pass two-factor sign-in; sign in again with the authenticator code.');
+                return 'user';
+            }
             const walletUser = getFirebaseAuth().currentUser;
             if (walletUser && walletUser.uid === user.uid) {
                 await walletUser.getIdToken(true).catch(() => { });

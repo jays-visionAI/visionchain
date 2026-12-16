@@ -15,7 +15,7 @@
 const assert = require("node:assert/strict");
 const { readFileSync } = require("node:fs");
 const { join } = require("node:path");
-const { isAdminToken, createAdminGate } = require("../adminGate");
+const { isAdminToken, isAdminSession, createAdminGate } = require("../adminGate");
 
 class HttpsError extends Error {
   constructor(code, message) {
@@ -24,11 +24,17 @@ class HttpsError extends Error {
   }
 }
 
+// What Firebase puts in `firebase` on a token from a password sign-in, with
+// and without the authenticator-app (TOTP) second step.
+const TOTP = { sign_in_provider: "password", sign_in_second_factor: "totp" };
+const PASSWORD_ONLY = { sign_in_provider: "password" };
+
 /** Decoded tokens keyed by the raw ID token string a client would send. */
 const TOKENS = {
-  "admin-token": { uid: "a1", email: "jays@visai.io", admin: true },
-  "role-token": { uid: "u1", email: "u1@example.com", role: "admin", isAdmin: true },
-  "plain-token": { uid: "u2", email: "u2@example.com" },
+  "admin-token": { uid: "a1", email: "admin@example.com", admin: true, firebase: TOTP },
+  "admin-password-only-token": { uid: "a1", email: "admin@example.com", admin: true, firebase: PASSWORD_ONLY },
+  "role-token": { uid: "u1", email: "u1@example.com", role: "admin", isAdmin: true, firebase: TOTP },
+  "plain-token": { uid: "u2", email: "u2@example.com", firebase: TOTP },
 };
 const gate = createAdminGate({
   HttpsError,
@@ -66,6 +72,19 @@ test("isAdmin: true in a token is not an admin", () => assert.equal(isAdminToken
 test("admin: 'true' (a string) is not an admin", () => assert.equal(isAdminToken({ admin: "true" }), false));
 test("admin: 1 is not an admin", () => assert.equal(isAdminToken({ admin: 1 }), false));
 
+// --- isAdminSession: the claim AND a TOTP-verified sign-in ---
+test("session: the claim with a TOTP sign-in is an admin session", () =>
+  assert.equal(isAdminSession({ admin: true, firebase: TOTP }), true));
+test("session: the claim from a password-only sign-in is not", () =>
+  assert.equal(isAdminSession({ admin: true, firebase: PASSWORD_ONLY }), false));
+test("session: the claim with no `firebase` section is not", () =>
+  assert.equal(isAdminSession({ admin: true }), false));
+test("session: the claim with an SMS second factor is not", () =>
+  assert.equal(isAdminSession({ admin: true, firebase: { sign_in_second_factor: "phone" } }), false));
+test("session: a TOTP sign-in without the claim is not", () =>
+  assert.equal(isAdminSession({ firebase: TOTP }), false));
+test("session: no token is not", () => assert.equal(isAdminSession(undefined), false));
+
 // --- assertAdminCaller (callables) ---
 const rejects = async (p, code) => {
   await assert.rejects(p, (e) => e instanceof HttpsError && e.code === code);
@@ -76,10 +95,14 @@ test("callable: a signed-in user is refused", () =>
 test("callable: a user whose token says role/isAdmin is refused", () =>
   rejects(gate.assertAdminCaller({ auth: { uid: "u1", token: TOKENS["role-token"] } }), "permission-denied"));
 test("callable: the claim without an email is refused", () =>
-  rejects(gate.assertAdminCaller({ auth: { uid: "a1", token: { admin: true } } }), "permission-denied"));
-test("callable: the admin claim passes and returns the lowercased email", async () => {
-  const email = await gate.assertAdminCaller({ auth: { uid: "a1", token: { email: "Jays@Visai.io", admin: true } } });
-  assert.equal(email, "jays@visai.io");
+  rejects(gate.assertAdminCaller({ auth: { uid: "a1", token: { admin: true, firebase: TOTP } } }), "permission-denied"));
+test("callable: the claim from a password-only sign-in is refused", () =>
+  rejects(gate.assertAdminCaller({ auth: { uid: "a1", token: TOKENS["admin-password-only-token"] } }), "permission-denied"));
+test("callable: the admin claim on a TOTP sign-in passes and returns the lowercased email", async () => {
+  const email = await gate.assertAdminCaller({
+    auth: { uid: "a1", token: { email: "Admin@Example.com", admin: true, firebase: TOTP } },
+  });
+  assert.equal(email, "admin@example.com");
 });
 
 // --- verifyAdminRequest (onRequest) ---
@@ -113,7 +136,12 @@ test("http: a user whose token says role/isAdmin is 403", async () => {
   assert.equal(out, null);
   assert.equal(res.statusCode, 403);
 });
-test("http: the admin claim passes, and nothing is sent", async () => {
+test("http: the admin claim from a password-only sign-in is 403", async () => {
+  const { out, res } = await http("Bearer admin-password-only-token");
+  assert.equal(out, null);
+  assert.equal(res.statusCode, 403);
+});
+test("http: the admin claim on a TOTP sign-in passes, and nothing is sent", async () => {
   const { out, res } = await http("Bearer admin-token");
   assert.equal(out.uid, "a1");
   assert.equal(res.statusCode, null);
@@ -131,6 +159,18 @@ test("index.js has no Firestore-based admin check left", () => {
     /collection\(\s*["']admins["']\s*\)/,
   ];
   for (const re of banned) assert.equal(re.test(src), false, `index.js still matches ${re}`);
+});
+
+// --- caller checks in index.js use the session test, not the bare claim ---
+test("index.js checks callers with isAdminSession, not isAdminToken", () => {
+  const src = readFileSync(join(__dirname, "..", "index.js"), "utf8")
+    .split("\n")
+    .filter((l) => !/^\s*(\/\/|\*)/.test(l))
+    .join("\n");
+  // isAdminToken is for an account's stored claims (isAdminAccount), never a
+  // caller's token.
+  assert.equal(/isAdminToken\(\s*(request|req|decoded|token)\b/.test(src), false);
+  assert.equal(/isAdminSession\(\s*decoded\s*\)/.test(src), true);
 });
 
 (async () => {

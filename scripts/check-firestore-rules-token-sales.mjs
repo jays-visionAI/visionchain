@@ -41,7 +41,9 @@ const anon = env.unauthenticatedContext().firestore();
 const stranger = env.authenticatedContext('s', { email: 'stranger@example.test' }).firestore();
 const investor = env.authenticatedContext('i', { email: 'investor@example.test' }).firestore();
 const investorMixedCase = env.authenticatedContext('i2', { email: 'Investor@Example.test' }).firestore();
-const claimAdmin = env.authenticatedContext('a', { email: 'boss@example.test', admin: true }).firestore();
+const claimAdmin = env.authenticatedContext('a', { email: 'boss@example.test', admin: true, firebase: { sign_in_provider: 'password', sign_in_second_factor: 'totp' } }).firestore();
+// The same claim from a sign-in that skipped the authenticator-app step.
+const claimAdminNo2fa = env.authenticatedContext('a', { email: 'boss@example.test', admin: true, firebase: { sign_in_provider: 'password' } }).firestore();
 const listedNoClaim = env.authenticatedContext('l', { email: 'listed@example.test' }).firestore(); // an address with no claim
 
 const mine = (db) => doc(db, 'token_sales', 'investor@example.test');
@@ -91,6 +93,8 @@ await check('claim admin uploads a new record (uploadTokenSaleData)', assertSucc
 await check('claim admin changes an amount', assertSucceeds(updateDoc(theirs(claimAdmin), { amountToken: 200000 })));
 await check('claim admin records a vesting deploy (deployVestingStatus)', assertSucceeds(setDoc(theirs(claimAdmin), { vestingTx: '0x1', status: 'VestingDeployed' }, { merge: true })));
 await check('claim admin deletes a record', assertSucceeds(deleteDoc(doc(claimAdmin, 'token_sales', 'new@example.test'))));
+await check('claim admin without the 2FA step cannot list token_sales', assertFails(getDocs(query(collection(claimAdminNo2fa, 'token_sales'), limit(500)))));
+await check('claim admin without the 2FA step cannot change an amount', assertFails(updateDoc(theirs(claimAdminNo2fa), { amountToken: 1 })));
 
 await env.cleanup();
 console.log(`token_sales rules: ${pass}/${pass + fail} passed`);

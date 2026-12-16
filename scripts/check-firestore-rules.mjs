@@ -150,9 +150,15 @@ const FEE_DOC = {
 /** Must not be caught by the `agents` rule: its collection is `dex`. */
 const DEX_AGENT_DOC = { id: 'mm-alpha', role: 'market_maker' };
 
-/** Admin by the `admin` claim, the only thing `isAdmin()` accepts since 2026-12-12. */
+/**
+ * Admin by the `admin` claim, the only thing `isAdmin()` accepts since
+ * 2026-12-12, on a sign-in that passed the authenticator-app (TOTP) second
+ * factor, required since 2026-12-16.
+ */
 const ADMIN_EMAIL = 'admin@example.com';
-const ADMIN_CLAIMS = { email: ADMIN_EMAIL, admin: true };
+const ADMIN_CLAIMS = { email: ADMIN_EMAIL, admin: true, firebase: { sign_in_provider: 'password', sign_in_second_factor: 'totp' } };
+/** The same admin claim from a password-only sign-in: no longer an admin. */
+const ADMIN_CLAIMS_NO_2FA = { email: ADMIN_EMAIL, admin: true, firebase: { sign_in_provider: 'password' } };
 
 /**
  * Classify one request. A rejection that is not a permission denial (say
@@ -188,6 +194,7 @@ async function runCases(rules) {
     const user = env.authenticatedContext('u1', { email: 'u1@example.com' }).firestore();
     const owner = env.authenticatedContext('owner1', { email: AGENT_DOC.ownerEmail }).firestore();
     const admin = env.authenticatedContext('admin1', ADMIN_CLAIMS).firestore();
+    const adminNo2fa = env.authenticatedContext('admin1', ADMIN_CLAIMS_NO_2FA).firestore();
     const results = [];
 
     // Re-seeded before every case, the way the server writes these documents
@@ -255,6 +262,10 @@ async function runCases(rules) {
     await ag("admin reads an agent's transactions", 'allow', () => getDoc(doc(admin, 'agents/alice/transactions/t1')));
     await ag('admin deletes an agent (the agent table)', 'allow', () => deleteDoc(doc(admin, 'agents/alice')));
     await ag('admin reads the fee ledger', 'allow', () => getDoc(doc(admin, 'fee_reconciliation/f1')));
+    // The admin claim alone, from a sign-in that skipped the authenticator-app step.
+    await ag('admin without the 2FA step lists agents', 'deny', () => getDocs(collection(adminNo2fa, 'agents')));
+    await ag('admin without the 2FA step deletes an agent', 'deny', () => deleteDoc(doc(adminNo2fa, 'agents/alice')));
+    await ag('admin without the 2FA step reads the fee ledger', 'deny', () => getDoc(doc(adminNo2fa, 'fee_reconciliation/f1')));
     await ag('signed-in user reads dex/agents/list (collection `dex`, unaffected)', 'allow', () => getDoc(doc(user, 'dex/agents/list/mm-alpha')));
 
     await env.cleanup();

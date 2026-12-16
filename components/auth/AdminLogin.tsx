@@ -1,5 +1,6 @@
 import { createSignal, Show, Switch, Match } from 'solid-js';
 import { useNavigate } from '@solidjs/router';
+import { signOut } from 'firebase/auth';
 import type { MultiFactorResolver, User } from 'firebase/auth';
 import QRCode from 'qrcode';
 import {
@@ -61,30 +62,41 @@ export default function AdminLogin() {
             setCode('');
             setStep('enroll');
         } catch (err: any) {
-            const c = err?.code;
-            if (c === 'auth/operation-not-allowed' || c === 'auth/admin-restricted-operation') {
-                // TOTP is not enabled on the Firebase project yet. Do not lock the
-                // admin out over a project setting; the console warns instead.
-                console.warn('[AdminLogin] TOTP MFA is not enabled on this project; continuing without it.');
-                navigate('/adminsystem', { replace: true });
-                return;
-            }
             console.error('[AdminLogin] TOTP enrollment could not start:', err);
             setError(totpErrorMessage(err));
         }
     };
 
+    // A session that holds the admin claim but skipped the code (the session
+    // the authenticator was enrolled in, say) is not an admin to the rules or
+    // the functions: end it and sign in again with the code.
+    const restartWithCode = async (message: string) => {
+        await signOut(getAdminFirebaseAuth()).catch(() => { });
+        resetToPassword();
+        setPassword('');
+        setError(message);
+    };
+
     // After the password (and, if enrolled, the code): who is this?
     const afterSignIn = async (user: User) => {
-        // Strict Role Check: admin is the custom claim on this session's
-        // token, never the users document's `role` (which a user could
-        // write on their own document). Partner still comes from `role`.
-        const role = await getAdminConsoleRole();
-        if (role === 'admin') {
+        const { claims, signInSecondFactor } = await user.getIdTokenResult(true);
+        if (claims.admin === true) {
+            // Admins must have an authenticator before they reach the console.
             if (!hasTotp(user)) {
                 await beginEnrollment(user);
                 return;
             }
+            if (signInSecondFactor !== 'totp') {
+                await restartWithCode('Sign in again and enter the code from your authenticator app.');
+                return;
+            }
+        }
+        // Strict Role Check: admin is the custom claim on this session's
+        // token (on a two-factor sign-in), never the users document's `role`
+        // (which a user could write on their own document). Partner still
+        // comes from `role`.
+        const role = await getAdminConsoleRole();
+        if (role === 'admin') {
             navigate('/adminsystem', { replace: true });
         } else if (role === 'partner') {
             navigate('/adminsystem', { replace: true });
@@ -147,7 +159,14 @@ export default function AdminLogin() {
         setIsLoading(true);
         try {
             await finishTotpEnrollment(user, en.secret, code(), 'Google Authenticator');
-            navigate('/adminsystem', { replace: true });
+            // Whether the session that enrolled now counts as a two-factor
+            // sign-in is up to Firebase; if it does not, sign in once more.
+            const { signInSecondFactor } = await user.getIdTokenResult(true);
+            if (signInSecondFactor === 'totp') {
+                navigate('/adminsystem', { replace: true });
+            } else {
+                await restartWithCode('Two-factor authentication is on. Sign in again with your password and the 6-digit code.');
+            }
         } catch (err: any) {
             console.error('Admin TOTP enrollment error:', err);
             setError(totpErrorMessage(err));
